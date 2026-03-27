@@ -326,96 +326,176 @@ def build_reward_gauge(total_reward, r_eco, penalty):
 
 
 def build_gradient_ascent(advantage):
-    eps    = PPO_EPSILON
-    r_vals = np.linspace(0.3, 1.9, 400)
-    A      = advantage
+    """
+    Landscape-style objective surface J(θ) plot.
 
-    linear  = r_vals * A
-    clipped = np.minimum(r_vals * A,
-                         np.clip(r_vals, 1 - eps, 1 + eps) * A)
+    Shows a smooth reward landscape with a local minimum, rising slope,
+    global maximum, and descending tail — mirroring the classic gradient
+    ascent diagram.  The current policy position is derived from the
+    advantage so the agent dot moves live with each simulation step.
+    Gradient ascent arrows step up from the current position toward the peak.
+    """
+    A   = advantage
+    eps = PPO_EPSILON
 
-    all_y   = np.concatenate([linear, clipped])
-    y_span  = max(abs(all_y.max()), abs(all_y.min()), 0.01)
-    y_lo    = all_y.min() - 0.12 * y_span
-    y_hi    = all_y.max() + 0.18 * y_span
+    # ── θ axis: policy parameter space (normalised 0→1) ─────────────────────
+    theta = np.linspace(0.0, 1.0, 600)
+
+    # ── Objective landscape: local valley → global peak → descent ───────────
+    # Composed of a mix of Gaussians to mimic the reference image shape.
+    peak_mu    = 0.62
+    peak_sigma = 0.13
+    valley_mu  = 0.38
+    valley_amp = 0.18
+
+    J = (
+          norm.pdf(theta, peak_mu, peak_sigma) * peak_sigma * np.sqrt(2 * np.pi)
+        - valley_amp * norm.pdf(theta, valley_mu, 0.09) * 0.09 * np.sqrt(2 * np.pi)
+        + 0.10 * theta
+    )
+    # Normalise to [0, 1]
+    J = (J - J.min()) / (J.max() - J.min())
+
+    # ── Current policy position driven by advantage ──────────────────────────
+    # Map advantage (roughly −2..+1) → position on the left slope (0.25..0.58)
+    agent_theta = float(np.clip(0.30 + 0.35 * (A + 1.5) / 2.5, 0.20, 0.58))
+    agent_J     = float(np.interp(agent_theta, theta, J))
+
+    # ── Gradient ascent arrow waypoints (4 steps up the slope) ──────────────
+    n_steps = 4
+    step_size = (peak_mu - 0.04 - agent_theta) / n_steps
+    arrow_thetas = [agent_theta + i * step_size for i in range(1, n_steps + 1)]
+    arrow_Js     = [float(np.interp(t, theta, J)) for t in arrow_thetas]
+
+    # ── Gradient tangent line (dashed, at the agent position) ───────────────
+    grad_slope  = float(np.interp(agent_theta + 0.01, theta, J) -
+                        np.interp(agent_theta - 0.01, theta, J)) / 0.02
+    tang_dx = 0.18
+    tang_x  = [agent_theta - tang_dx * 0.5, agent_theta + tang_dx]
+    tang_y  = [agent_J - grad_slope * tang_dx * 0.5,
+               agent_J + grad_slope * tang_dx]
+
+    # ── Global maximum position ───────────────────────────────────────────────
+    peak_idx   = int(np.argmax(J))
+    peak_theta = float(theta[peak_idx])
+    peak_J     = float(J[peak_idx])
 
     fig = go.Figure()
 
+    # ── Area fill under the curve ─────────────────────────────────────────────
+    fig.add_trace(go.Scatter(
+        x=np.concatenate([theta, theta[::-1]]),
+        y=np.concatenate([J, np.zeros_like(J)]),
+        fill="toself",
+        fillcolor="rgba(14,165,233,0.07)",
+        line=dict(width=0),
+        hoverinfo="none", showlegend=False))
+
+    # ── Objective landscape curve ─────────────────────────────────────────────
+    fig.add_trace(go.Scatter(
+        x=theta, y=J, mode="lines",
+        line=dict(color=C_SKY, width=2.8),
+        name="J(θ)  objective surface",
+        hovertemplate="θ=%{x:.3f}<br>J=%{y:.3f}<extra></extra>"))
+
+    # ── Gradient tangent (dashed amber) ──────────────────────────────────────
+    fig.add_trace(go.Scatter(
+        x=tang_x, y=tang_y, mode="lines",
+        line=dict(color=C_AMBER, width=1.6, dash="dash"),
+        name="∇J(θ)  gradient",
+        hoverinfo="none"))
+
+    # ── Gradient ascent arrows (green) ───────────────────────────────────────
+    prev_t, prev_j = agent_theta, agent_J
+    for i, (at, aj) in enumerate(zip(arrow_thetas, arrow_Js)):
+        fig.add_annotation(
+            x=at,  y=aj,
+            ax=prev_t, ay=prev_j,
+            xref="x", yref="y", axref="x", ayref="y",
+            showarrow=True,
+            arrowhead=2, arrowsize=1.4, arrowwidth=2.2,
+            arrowcolor=C_GREEN)
+        prev_t, prev_j = at, aj
+
+    # ── "Gradient ascent" label near the arrows ───────────────────────────────
+    mid_t = agent_theta + step_size * 2.0
+    mid_j = float(np.interp(mid_t, theta, J))
+    fig.add_annotation(
+        x=mid_t, y=mid_j,
+        text="<b>Gradient ascent</b>",
+        showarrow=False,
+        font=dict(size=9, color=C_GREEN, family=FONT_SANS),
+        xanchor="left", yanchor="bottom",
+        xshift=8, yshift=6)
+
+    # ── Global maximum marker ─────────────────────────────────────────────────
+    fig.add_trace(go.Scatter(
+        x=[peak_theta], y=[peak_J], mode="markers",
+        marker=dict(size=13, color=C_RED, symbol="star",
+                    line=dict(color="white", width=1.8)),
+        name="Global maximum",
+        hovertemplate=f"θ={peak_theta:.3f}<br>J={peak_J:.3f}<extra></extra>"))
+    fig.add_annotation(
+        x=peak_theta, y=peak_J,
+        text="<b>Global maximum</b>",
+        showarrow=False,
+        font=dict(size=9, color=C_RED, family=FONT_SANS),
+        xanchor="center", yanchor="bottom", yshift=12)
+
+    # ── Current policy (agent) dot ────────────────────────────────────────────
+    fig.add_trace(go.Scatter(
+        x=[agent_theta], y=[agent_J], mode="markers",
+        marker=dict(size=14, color=C_INDIGO, symbol="circle",
+                    line=dict(color="white", width=2.5)),
+        name=f"Policy θ  (Aₜ={A:+.3f})",
+        hovertemplate=f"θ={agent_theta:.3f}<br>J={agent_J:.3f}<extra></extra>"))
+    fig.add_annotation(
+        x=agent_theta, y=agent_J,
+        text=f"<b>θ  (Aₜ={A:+.3f})</b>",
+        showarrow=False,
+        font=dict(size=9, color=C_INDIGO, family=FONT_MONO),
+        xanchor="right", yanchor="top",
+        xshift=-10, yshift=-6)
+
+    # ── Clip region band (PPO constraint shown as shaded column) ─────────────
+    clip_lo = float(np.interp(max(agent_theta - eps * 0.5, 0), theta, J))
+    clip_hi = float(np.interp(min(agent_theta + eps * 0.5, 1), theta, J))
     fig.add_shape(type="rect",
-        x0=1 - eps, x1=1 + eps, y0=y_lo, y1=y_hi,
-        fillcolor="rgba(37,99,235,0.06)",
-        line=dict(color=C_BLUE, width=1, dash="dot"),
+        x0=max(agent_theta - eps * 0.5, 0.0),
+        x1=min(agent_theta + eps * 0.5, 1.0),
+        y0=0, y1=1.05,
+        fillcolor="rgba(37,99,235,0.07)",
+        line=dict(color=C_BLUE, width=0.8, dash="dot"),
         layer="below")
     fig.add_annotation(
-        x=1.0, y=y_hi, yshift=-2,
-        text=f"<b>Clip  [{1-eps:.1f}, {1+eps:.1f}]</b>",
+        x=agent_theta, y=1.04,
+        text=f"<b>ε-clip = ±{eps}</b>",
         showarrow=False,
-        font=dict(size=9, color=C_BLUE, family=FONT_SANS),
+        font=dict(size=8, color=C_BLUE, family=FONT_SANS),
         yanchor="top")
 
-    fig.add_trace(go.Scatter(
-        x=r_vals, y=linear, mode="lines",
-        line=dict(color=C_BORDER, width=1.8, dash="dash"),
-        name="r·A  (unclipped)", showlegend=True,
-        hovertemplate="r=%{x:.2f}<br>r·A=%{y:.4f}<extra></extra>"))
-
-    fig.add_trace(go.Scatter(
-        x=r_vals, y=clipped, mode="lines",
-        line=dict(color=C_BLUE, width=2.8),
-        name="L^CLIP  (PPO)", showlegend=True,
-        hovertemplate="r=%{x:.2f}<br>L^CLIP=%{y:.4f}<extra></extra>"))
-
-    l_curr = float(np.interp(1.0, r_vals, clipped))
-    fig.add_shape(type="line", x0=1.0, x1=1.0, y0=y_lo, y1=l_curr,
-                  line=dict(color=C_MUTED, width=1, dash="dot"))
-    fig.add_trace(go.Scatter(
-        x=[1.0], y=[l_curr], mode="markers",
-        marker=dict(size=14, color=C_RED, symbol="circle",
-                    line=dict(color="white", width=2.5)),
-        name="Current policy  (r=1)", showlegend=True,
-        hovertemplate=f"r=1.00<br>L={l_curr:.4f}<extra></extra>"))
-
-    delta_r  = 0.20 * (1 if A >= 0 else -1)
-    r_tip    = float(np.clip(1.0 + delta_r, r_vals[0], r_vals[-1]))
-    l_tip    = float(np.interp(r_tip, r_vals, clipped))
-    arr_col  = C_GREEN if A >= 0 else C_RED
-    dir_lbl  = ("→ Increase action prob" if A >= 0
-                else "← Decrease action prob")
-
+    # ── Advantage badge (top-left) ────────────────────────────────────────────
+    adv_col = C_GREEN if A >= 0 else C_RED
     fig.add_annotation(
-        x=r_tip, y=l_tip,
-        ax=1.0,  ay=l_curr,
-        xref="x", yref="y", axref="x", ayref="y",
-        showarrow=True,
-        arrowhead=3, arrowsize=1.6, arrowwidth=3, arrowcolor=arr_col)
-
-    label_xshift = 10 if A >= 0 else -10
-    fig.add_annotation(
-        x=r_tip, y=l_tip,
-        text=f"<b>∇ Gradient Ascent<br>{dir_lbl}</b>",
-        showarrow=False,
-        font=dict(size=9, color=arr_col, family=FONT_SANS),
-        xanchor="left" if A >= 0 else "right",
-        xshift=label_xshift, align="left")
-
-    fig.add_annotation(
-        x=0.32, y=y_hi, yshift=-2,
+        x=0.01, y=1.04,
         text=f"<b>Aₜ = {A:+.4f}</b>",
         showarrow=False, xanchor="left", yanchor="top",
-        font=dict(size=10, color=C_AMBER, family=FONT_MONO))
+        font=dict(size=10, color=adv_col, family=FONT_MONO))
 
     fig.update_layout(**PLOT_BASE,
-        margin=dict(l=58, r=20, t=32, b=44),
+        margin=dict(l=58, r=20, t=28, b=48),
         xaxis=dict(**AXIS_STYLE,
-                   title="Probability Ratio  rₜ(θ)",
-                   range=[0.25, 1.95], dtick=0.2,
-                   tickvals=[0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8],
+                   title="Policy parameter space  θ",
+                   range=[-0.02, 1.02],
+                   tickvals=[0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
                    tickformat=".1f"),
         yaxis=dict(**AXIS_STYLE,
-                   title="Objective  L^CLIP(θ)",
-                   tickformat=".3f"),
-        legend=dict(x=0.01, y=0.01 if A >= 0 else 0.99,
-                    yanchor="bottom" if A >= 0 else "top",
+                   title="Objective  J(θ)",
+                   range=[-0.04, 1.12],
+                   tickvals=[0.0, 0.25, 0.50, 0.75, 1.0],
+                   tickformat=".2f"),
+        legend=dict(x=0.01, y=0.01,
+                    yanchor="bottom",
                     font=dict(size=9, family=FONT_SANS),
                     bgcolor="rgba(255,255,255,0.85)",
                     bordercolor=C_BORDER, borderwidth=1),
