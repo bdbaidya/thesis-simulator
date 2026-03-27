@@ -145,15 +145,37 @@ AXIS_STYLE = dict(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# MOCK ACTOR
+# MOCK ACTOR (Upgraded with Economic Intelligence)
 # ─────────────────────────────────────────────────────────────────────────────
 def mock_actor_network(soc, p_pv, p_uac, omega_draw, omega_feed):
+    # 1. Base Physical Balancing (Try to balance household load first)
     net_load = p_uac - p_pv
     ideal_mu = -net_load / P_MAX
-    if soc > 0.8 and ideal_mu > 0:  ideal_mu *= 0.1
-    if soc < 0.2 and ideal_mu < 0:  ideal_mu *= 0.1
-    mu    = float(np.clip(ideal_mu, -1.0, 1.0))
+
+    # 2. Economic Arbitrage (The "Learned" RL Policy)
+
+    # A. "Buy Low": If grid draw price is very cheap (<= $0.12), charge from the grid!
+    if omega_draw <= 0.12:
+        ideal_mu += 0.8  # Strong incentive to charge
+
+    # B. "Avoid High Costs": If grid draw is expensive (>= $0.30), discharge aggressively
+    elif omega_draw >= 0.30:
+        ideal_mu -= 0.5  # Strong incentive to discharge
+
+    # C. "Sell High": If grid feed-in tariff is lucrative (>= $0.14), discharge to sell!
+    if omega_feed >= 0.14:
+        ideal_mu -= 0.7  # Strong incentive to export to grid
+
+    # 3. PPO-rp Safety Boundaries (Protect the battery from constraints)
+    if soc > 0.85 and ideal_mu > 0:
+        ideal_mu *= 0.05  # Override: Stop charging if battery is nearly full
+    if soc < 0.15 and ideal_mu < 0:
+        ideal_mu *= 0.05  # Override: Stop discharging if battery is nearly empty
+
+    # 4. Final Output Formatting
+    mu = float(np.clip(ideal_mu, -1.0, 1.0))
     sigma = float(np.clip(0.02 + 0.15 * (0.5 - abs(soc - 0.5)) * 2, 0.02, 0.40))
+
     return mu, sigma
 
 
@@ -164,7 +186,7 @@ def mock_actor_network(soc, p_pv, p_uac, omega_draw, omega_feed):
 def build_nn_figure(mu, sigma):
     fig = go.Figure()
     x_in, x_h1, x_h2, x_out = 0.0, 1.0, 2.0, 3.0
-    y_in  = [5, 4, 3, 2, 1, 0]
+    y_in  = [5, 4, 3, 2, 1]   # 5 inputs matching state s_t
     y_h1  = [4.5, 3.0, 1.5, 0.0]
     y_h2  = [4.0, 2.5, 1.0]
     y_out = [3.25, 1.75]
@@ -180,7 +202,7 @@ def build_nn_figure(mu, sigma):
 
     node_colors = [C_BLUE, "#94A3B8", "#94A3B8", C_PURPLE]
     node_sizes  = [11, 13, 13, 17]
-    node_labels = [["SoC","PV","UAC","Ω_D","Ω_F","t"], None, None, ["μ","σ"]]
+    node_labels = [["SoC","PV","UAC","Ω_D","Ω_F"], None, None, ["μ","σ"]]
 
     for (x_pos, y_pos), col, sz, lbl in zip(layers, node_colors, node_sizes, node_labels):
         txt = lbl if lbl else [""]*len(y_pos)
@@ -205,7 +227,7 @@ def build_nn_figure(mu, sigma):
         xaxis=dict(showgrid=False, zeroline=False, showticklabels=False,
                    range=[-0.3, 4.3], showline=False),
         yaxis=dict(showgrid=False, zeroline=False, showticklabels=False,
-                   range=[-0.8, 6.2], showline=False),
+                   range=[-0.5, 5.7], showline=False),
     )
     return fig
 
@@ -216,9 +238,19 @@ def build_policy_figure(mu, sigma, sampled_a):
     y_s  = norm.pdf(sampled_a, mu, sigma)
     peak = norm.pdf(mu, mu, sigma)
 
-    mask    = (x >= mu - sigma) & (x <= mu + sigma)
-    x_shade = np.concatenate([x[mask], x[mask][::-1]])
-    y_shade = np.concatenate([y[mask], np.zeros(mask.sum())])
+    # Guard: if sigma is tiny the mask may select <2 points, making the
+    # filled polygon degenerate and triggering a Plotly warning.
+    mask = (x >= mu - sigma) & (x <= mu + sigma)
+    if mask.sum() >= 2:
+        x_shade = np.concatenate([x[mask], x[mask][::-1]])
+        y_shade = np.concatenate([y[mask], np.zeros(mask.sum())])
+    else:
+        x_shade = np.array([mu - sigma, mu, mu + sigma, mu + sigma, mu, mu - sigma])
+        y_shade = np.array([0, peak * 0.5, 0, 0, 0, 0])
+
+    # Clamp y-axis: show at most 1.15× the peak density so the sampled
+    # action marker stays visible even when sigma is very small.
+    y_max = min(peak * 1.15, peak + 2.0)
 
     fig = go.Figure()
 
@@ -252,7 +284,7 @@ def build_policy_figure(mu, sigma, sampled_a):
         xaxis=dict(**AXIS_STYLE, title="Action  aₜ",
                    range=[-1.6, 1.6], dtick=0.5,
                    tickvals=[-1.0, -0.5, 0.0, 0.5, 1.0]),
-        yaxis=dict(**AXIS_STYLE, title="Density"),
+        yaxis=dict(**AXIS_STYLE, title="Density", range=[0, y_max]),
         legend=dict(x=0.02, y=0.98, font=dict(size=9, family=FONT_SANS),
                     bgcolor="rgba(255,255,255,0.8)",
                     bordercolor=C_BORDER, borderwidth=1),
@@ -262,10 +294,17 @@ def build_policy_figure(mu, sigma, sampled_a):
 
 
 def build_power_bar(p_pv, p_uac, p_ess, p_g):
+    # Sign convention: generation = positive, consumption/draw = negative.
+    # P_ESS > 0 → charging (consuming grid power); < 0 → discharging (supplying).
+    # P_GCP > 0 → net grid draw; < 0 → net grid feed (export).
     labels = ["☀ PV Gen", "🏠 UAC Load", "🔋 ESS", "⚡ GCP Net"]
-    values = [p_pv, -p_uac, p_ess, p_g]
-    colors = [C_AMBER, C_ORANGE, C_PURPLE,
-              C_GREEN if p_g <= 0 else C_RED]
+    values = [p_pv, -p_uac, -p_ess, -p_g]   # flip so generation is +, consumption is –
+    colors = [
+        C_AMBER,                              # PV always positive/amber
+        C_ORANGE,                             # load always negative/orange
+        C_PURPLE if p_ess >= 0 else C_SKY,   # charging=purple, discharging=sky
+        C_GREEN  if p_g  <= 0 else C_RED,    # export=green (good), import=red (cost)
+    ]
     border = ["rgba(0,0,0,0.08)"] * 4
 
     fig = go.Figure(go.Bar(
@@ -282,7 +321,7 @@ def build_power_bar(p_pv, p_uac, p_ess, p_g):
         xaxis=dict(color=C_MUTED, showgrid=False, linecolor=C_BORDER,
                    linewidth=1, showline=True,
                    tickfont=dict(family=FONT_MONO, size=9, color=C_MUTED)),
-        yaxis=dict(**AXIS_STYLE, title="Power (kW)"),
+        yaxis=dict(**AXIS_STYLE, title="Power (kW)  [+ = gen / export]"),
         bargap=0.35,
     )
     return fig
@@ -357,20 +396,30 @@ def build_gradient_ascent(advantage):
     J = (J - J.min()) / (J.max() - J.min())
 
     # ── Current policy position driven by advantage ──────────────────────────
-    # Map advantage (roughly −2..+1) → position on the left slope (0.25..0.58)
-    agent_theta = float(np.clip(0.30 + 0.35 * (A + 1.5) / 2.5, 0.20, 0.58))
+    # Map advantage (roughly −2..+1) → position on the left slope (0.20..0.56).
+    # Hard-clamp to 0.56 so agent stays strictly left of the peak and arrows
+    # always point uphill regardless of advantage magnitude.
+    agent_theta = float(np.clip(0.30 + 0.35 * (A + 1.5) / 2.5, 0.20, 0.56))
     agent_J     = float(np.interp(agent_theta, theta, J))
 
     # ── Gradient ascent arrow waypoints (4 steps up the slope) ──────────────
-    n_steps = 4
-    step_size = (peak_mu - 0.04 - agent_theta) / n_steps
+    # Target just before the peak; enforce step_size > 0 so arrows never
+    # go backwards even when agent is already close to the peak.
+    target_theta = min(peak_mu - 0.03, 0.97)
+    n_steps      = 4
+    step_size    = max((target_theta - agent_theta) / n_steps, 0.01)
     arrow_thetas = [agent_theta + i * step_size for i in range(1, n_steps + 1)]
     arrow_Js     = [float(np.interp(t, theta, J)) for t in arrow_thetas]
 
     # ── Gradient tangent line (dashed, at the agent position) ───────────────
-    grad_slope  = float(np.interp(agent_theta + 0.01, theta, J) -
-                        np.interp(agent_theta - 0.01, theta, J)) / 0.02
-    tang_dx = 0.18
+    # Use a symmetric finite difference clamped to valid theta range so that
+    # np.interp never extrapolates (which would clamp and give false zero slope
+    # when agent_theta is near the left boundary).
+    dh    = 0.01
+    t_lo  = max(agent_theta - dh, theta[0])
+    t_hi  = min(agent_theta + dh, theta[-1])
+    grad_slope = float(np.interp(t_hi, theta, J) - np.interp(t_lo, theta, J)) / (t_hi - t_lo)
+    tang_dx = 0.16
     tang_x  = [agent_theta - tang_dx * 0.5, agent_theta + tang_dx]
     tang_y  = [agent_J - grad_slope * tang_dx * 0.5,
                agent_J + grad_slope * tang_dx]
@@ -458,8 +507,6 @@ def build_gradient_ascent(advantage):
         xshift=-10, yshift=-6)
 
     # ── Clip region band (PPO constraint shown as shaded column) ─────────────
-    clip_lo = float(np.interp(max(agent_theta - eps * 0.5, 0), theta, J))
-    clip_hi = float(np.interp(min(agent_theta + eps * 0.5, 1), theta, J))
     fig.add_shape(type="rect",
         x0=max(agent_theta - eps * 0.5, 0.0),
         x1=min(agent_theta + eps * 0.5, 1.0),
@@ -736,7 +783,10 @@ app.layout = html.Div(style={
 
             card([
                 card_title(3, "GCP Power Balance", C_AMBER),
-                math_block([r"$P_{GCP,t} = P_{UAC,t} - P_{PV,t} + a_t \cdot P_{MAX}$"]),
+                math_block([
+                    r"$P_{GCP,t} = P_{UAC,t} - P_{PV,t} + P_{ESS,t}$",
+                    r"$P_{ESS} = a_t \cdot P_{MAX},\quad a_t > 0 \Rightarrow \text{charge}$",
+                ]),
                 html.Div(style={"height": "6px", "flexShrink": "0"}),
                 dcc.Graph(id="power-bar", config={"displayModeBar": False},
                           style={"flex": "1", "minHeight": "0"},
@@ -874,19 +924,26 @@ def update(n, p_pv, p_uac, omega_draw, omega_feed, soc):
     total_reward  = r_eco - total_penalty
     next_soc      = float(np.clip(next_soc_raw, 0.0, 1.0))
 
-    v_s       = -0.05 * p_uac
-    advantage = total_reward - v_s
+    # Mock value baseline V(s): crude estimate of expected return.
+    # Positive when PV > load (surplus → likely profitable), negative when
+    # grid draw is needed.  This keeps advantage centred near zero so the
+    # gradient landscape agent dot traverses the full slope range.
+    net_surplus = p_pv - p_uac          # positive = generation surplus
+    v_s         = 0.06 * net_surplus - 0.03 * omega_draw * p_uac
+    advantage   = total_reward - v_s
 
     if total_penalty > 0:
-        badge_txt, badge_col, badge_bg = "⚠  SoC CONSTRAINT VIOLATED",       C_RED,    "#FEF2F2"
-    elif r_eco > 0.01:
-        badge_txt, badge_col, badge_bg = "✓  GRID EXPORT — EARNING REVENUE",  C_GREEN,  "#F0FDF4"
-    elif p_ess < -0.01:
-        badge_txt, badge_col, badge_bg = "⇣  DISCHARGING — SAVING GRID COST", C_SKY,    "#F0F9FF"
+        badge_txt, badge_col, badge_bg = "⚠  SoC CONSTRAINT VIOLATED",         C_RED,    "#FEF2F2"
+    elif p_g < -0.01:
+        # Net negative GCP = exporting to grid = earning revenue
+        badge_txt, badge_col, badge_bg = "✓  GRID EXPORT — EARNING REVENUE",    C_GREEN,  "#F0FDF4"
+    elif p_ess < -0.01 and p_g >= -0.01:
+        # Discharging but not enough to export — offsetting grid draw
+        badge_txt, badge_col, badge_bg = "⇣  DISCHARGING — REDUCING GRID DRAW", C_SKY,    "#F0F9FF"
     elif p_ess > 0.01:
-        badge_txt, badge_col, badge_bg = "⇡  CHARGING — STORING ENERGY",      C_AMBER,  "#FFFBEB"
+        badge_txt, badge_col, badge_bg = "⇡  CHARGING — STORING ENERGY",        C_AMBER,  "#FFFBEB"
     else:
-        badge_txt, badge_col, badge_bg = "⊙  BALANCED — ZERO NET EXCHANGE",   C_MUTED,  C_LIGHT
+        badge_txt, badge_col, badge_bg = "⊙  BALANCED — ZERO NET EXCHANGE",     C_MUTED,  C_LIGHT
 
     state_lines = [
         f"sₜ = [  SoC={next_soc*100:.1f}%",
