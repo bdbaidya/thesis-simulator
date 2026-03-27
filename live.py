@@ -5,357 +5,774 @@ import plotly.graph_objects as go
 import numpy as np
 from scipy.stats import norm
 
-# Initialize Dash with FontAwesome for icons
-FA_STYLESHEET = "https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css"
-app = dash.Dash(__name__, external_stylesheets=[FA_STYLESHEET])
-app.title = "PPO-rp Enterprise AI Dashboard"
+# ─────────────────────────────────────────────────────────────────────────────
+# APP INIT
+# ─────────────────────────────────────────────────────────────────────────────
+FA = "https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css"
+GF = ("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&"
+      "family=JetBrains+Mono:wght@400;600&display=swap")
+app = dash.Dash(__name__, external_stylesheets=[FA, GF])
+app.title = "PPO-rp Microgrid Agent · Live Simulation"
 
-# System Constants
-P_MAX = 2.5
-BATTERY_CAPACITY = 5.0
-DT = 0.25
-PENALTY_LAMBDA = 100
-PPO_EPSILON = 0.2
+# ─────────────────────────────────────────────────────────────────────────────
+# CONSTANTS
+# ─────────────────────────────────────────────────────────────────────────────
+P_MAX          = 2.5
+BATTERY_CAP    = 5.0
+DT             = 0.25
+PENALTY_LAMBDA = 100.0
+PPO_EPSILON    = 0.2
+
+# ── Colour palette (light/white theme) ───────────────────────────────────────
+C_BG       = "#F7F8FA"
+C_WHITE    = "#FFFFFF"
+C_BORDER   = "#E2E8F0"
+C_TEXT     = "#1E293B"
+C_MUTED    = "#64748B"
+C_LIGHT    = "#F1F5F9"
+
+C_BLUE     = "#2563EB"   # primary
+C_SKY      = "#0EA5E9"
+C_GREEN    = "#10B981"
+C_AMBER    = "#F59E0B"
+C_RED      = "#EF4444"
+C_PURPLE   = "#8B5CF6"
+C_ORANGE   = "#F97316"
+C_INDIGO   = "#6366F1"
+
+# ── Shared plot style ─────────────────────────────────────────────────────────
+FONT_MONO = "JetBrains Mono, monospace"
+FONT_SANS = "Inter, sans-serif"
+
+PLOT_BASE = dict(
+    plot_bgcolor  = C_WHITE,
+    paper_bgcolor = "rgba(0,0,0,0)",
+    font          = dict(family=FONT_SANS, color=C_TEXT, size=10),
+)
+AXIS_STYLE = dict(
+    showgrid    = True,
+    gridcolor   = "#F1F5F9",
+    gridwidth   = 1,
+    zeroline    = True,
+    zerolinecolor = "#CBD5E1",
+    zerolinewidth = 1,
+    linecolor   = C_BORDER,
+    linewidth   = 1,
+    showline    = True,
+    tickfont    = dict(family=FONT_MONO, size=9, color=C_MUTED),
+    title_font  = dict(family=FONT_SANS, size=10, color=C_TEXT),
+)
 
 
-# --- MOCK ACTOR NETWORK LOGIC ---
+# ─────────────────────────────────────────────────────────────────────────────
+# MOCK ACTOR
+# ─────────────────────────────────────────────────────────────────────────────
 def mock_actor_network(soc, p_pv, p_uac, omega_draw, omega_feed):
     net_load = p_uac - p_pv
     ideal_mu = -net_load / P_MAX
-    if soc > 0.8 and ideal_mu > 0: ideal_mu *= 0.1
-    if soc < 0.2 and ideal_mu < 0: ideal_mu *= 0.1
-    mu = float(np.clip(ideal_mu, -1.0, 1.0))
-    sigma = float(np.clip(0.02 + 0.15 * (0.5 - abs(soc - 0.5)) * 2, 0.01, 0.5))
+    if soc > 0.8 and ideal_mu > 0:  ideal_mu *= 0.1
+    if soc < 0.2 and ideal_mu < 0:  ideal_mu *= 0.1
+    mu    = float(np.clip(ideal_mu, -1.0, 1.0))
+    sigma = float(np.clip(0.02 + 0.15 * (0.5 - abs(soc - 0.5)) * 2, 0.02, 0.40))
     return mu, sigma
 
 
-# --- NEURAL NETWORK VISUALIZER ---
-def create_nn_figure(mu, sigma):
+# ─────────────────────────────────────────────────────────────────────────────
+# FIGURE BUILDERS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def build_nn_figure(mu, sigma):
     fig = go.Figure()
-    x_in, x_hid, x_out = 0, 1, 2
-    y_in, y_hid, y_out = [5, 4, 3, 2, 1, 0], [4, 3, 2, 1], [3, 2]
+    x_in, x_h1, x_h2, x_out = 0.0, 1.0, 2.0, 3.0
+    y_in  = [5, 4, 3, 2, 1, 0]
+    y_h1  = [4.5, 3.0, 1.5, 0.0]
+    y_h2  = [4.0, 2.5, 1.0]
+    y_out = [3.25, 1.75]
+    layers = [(x_in, y_in), (x_h1, y_h1), (x_h2, y_h2), (x_out, y_out)]
 
-    for y1 in y_in:
-        for y2 in y_hid:
-            fig.add_trace(
-                go.Scatter(x=[x_in, x_hid], y=[y1, y2], mode='lines', line=dict(color='rgba(150,150,150,0.2)', width=1),
-                           hoverinfo='none'))
-    for y1 in y_hid:
-        for y2 in y_out:
-            fig.add_trace(go.Scatter(x=[x_hid, x_out], y=[y1, y2], mode='lines',
-                                     line=dict(color='rgba(150,150,150,0.4)', width=1.5), hoverinfo='none'))
+    # Connections
+    for (xa, ya), (xb, yb) in zip(layers[:-1], layers[1:]):
+        for a in ya:
+            for b in yb:
+                fig.add_trace(go.Scatter(
+                    x=[xa, xb], y=[a, b], mode="lines",
+                    line=dict(color="rgba(37,99,235,0.10)", width=0.9),
+                    hoverinfo="none", showlegend=False))
 
-    fig.add_trace(go.Scatter(x=[x_in] * 6, y=y_in, mode='markers', marker=dict(size=12, color='#3498db')))
-    fig.add_trace(go.Scatter(x=[x_hid] * 4, y=y_hid, mode='markers', marker=dict(size=14, color='#95a5a6')))
-    fig.add_trace(go.Scatter(x=[x_out] * 2, y=y_out, mode='markers', marker=dict(size=18, color='#8e44ad')))
+    node_colors = [C_BLUE, "#94A3B8", "#94A3B8", C_PURPLE]
+    node_sizes  = [11, 13, 13, 17]
+    node_labels = [["SoC","PV","UAC","Ω_D","Ω_F","t"], None, None, ["μ","σ"]]
 
-    fig.add_annotation(x=2.1, y=3, text=f"μ = {mu:+.2f}", showarrow=False, font=dict(size=13, color="black"),
-                       xanchor="left")
-    fig.add_annotation(x=2.1, y=2, text=f"σ = {sigma:.2f}", showarrow=False, font=dict(size=13, color="black"),
-                       xanchor="left")
+    for (x_pos, y_pos), col, sz, lbl in zip(layers, node_colors, node_sizes, node_labels):
+        txt = lbl if lbl else [""]*len(y_pos)
+        tp  = ("middle left"  if x_pos == x_in  else
+               "middle right" if x_pos == x_out else "top center")
+        fig.add_trace(go.Scatter(
+            x=[x_pos]*len(y_pos), y=y_pos, mode="markers+text",
+            marker=dict(size=sz, color=col,
+                        line=dict(color="white", width=1.5),
+                        opacity=0.95),
+            text=txt, textposition=tp,
+            textfont=dict(size=8, color=C_MUTED),
+            hoverinfo="none", showlegend=False))
 
-    fig.update_layout(
-        margin=dict(l=10, r=60, t=10, b=10),
-        xaxis=dict(showgrid=False, zeroline=False, showticklabels=False, range=[-0.2, 2.8]),
-        yaxis=dict(showgrid=False, zeroline=False, showticklabels=False, range=[-0.5, 6.5]),
-        showlegend=False, autosize=True, plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)"
+    # Output value annotations
+    for txt, yy in zip([f"μ = {mu:+.3f}", f"σ = {sigma:.3f}"], y_out):
+        fig.add_annotation(x=3.18, y=yy, text=f"<b>{txt}</b>",
+                           showarrow=False, xanchor="left",
+                           font=dict(size=11, color=C_PURPLE, family=FONT_MONO))
+
+    fig.update_layout(**PLOT_BASE,
+        margin=dict(l=10, r=70, t=10, b=10), height=165,
+        xaxis=dict(showgrid=False, zeroline=False, showticklabels=False,
+                   range=[-0.3, 4.3], showline=False),
+        yaxis=dict(showgrid=False, zeroline=False, showticklabels=False,
+                   range=[-0.8, 6.2], showline=False),
     )
     return fig
 
 
-# --- REUSABLE UI COMPONENTS ---
-HEADER_STYLE = {'marginTop': '0', 'color': '#2c3e50', 'fontSize': '14px', 'borderBottom': '1px solid #eee',
-                'paddingBottom': '8px', 'fontWeight': 'bold'}
+def build_policy_figure(mu, sigma, sampled_a):
+    x    = np.linspace(-1.5, 1.5, 600)
+    y    = norm.pdf(x, mu, sigma)
+    y_s  = norm.pdf(sampled_a, mu, sigma)
+    peak = norm.pdf(mu, mu, sigma)
+
+    # ±1σ shaded band
+    mask    = (x >= mu - sigma) & (x <= mu + sigma)
+    x_shade = np.concatenate([x[mask], x[mask][::-1]])
+    y_shade = np.concatenate([y[mask], np.zeros(mask.sum())])
+
+    fig = go.Figure()
+
+    # Shaded ±σ region
+    fig.add_trace(go.Scatter(
+        x=x_shade, y=y_shade, fill="toself",
+        fillcolor="rgba(37,99,235,0.07)",
+        line=dict(width=0), hoverinfo="none", showlegend=False))
+
+    # Main distribution curve
+    fig.add_trace(go.Scatter(
+        x=x, y=y, mode="lines",
+        line=dict(color=C_BLUE, width=2.5),
+        name="π(a|s)", showlegend=True,
+        hovertemplate="a=%{x:.3f}<br>p=%{y:.3f}<extra></extra>"))
+
+    # μ vertical line
+    fig.add_shape(type="line", x0=mu, x1=mu, y0=0, y1=peak,
+                  line=dict(color=C_BLUE, width=1.5, dash="dot"))
+    fig.add_annotation(x=mu, y=peak, text="μ", showarrow=False,
+                       font=dict(size=10, color=C_BLUE), yshift=10)
+
+    # Sampled action
+    fig.add_trace(go.Scatter(
+        x=[sampled_a], y=[y_s], mode="markers",
+        marker=dict(size=12, color=C_RED, symbol="diamond",
+                    line=dict(color="white", width=2)),
+        name=f"aₜ = {sampled_a:+.3f}", showlegend=True,
+        hovertemplate=f"Sampled: {sampled_a:+.3f}<extra></extra>"))
+
+    # Action=0 reference
+    fig.add_vline(x=0, line=dict(color=C_BORDER, width=1, dash="dot"))
+
+    fig.update_layout(**PLOT_BASE,
+        margin=dict(l=50, r=20, t=18, b=44), height=200,
+        xaxis=dict(**AXIS_STYLE, title="Action  aₜ",
+                   range=[-1.6, 1.6], dtick=0.5,
+                   tickvals=[-1.0, -0.5, 0.0, 0.5, 1.0]),
+        yaxis=dict(**AXIS_STYLE, title="Density"),
+        legend=dict(x=0.02, y=0.98, font=dict(size=9, family=FONT_SANS),
+                    bgcolor="rgba(255,255,255,0.8)",
+                    bordercolor=C_BORDER, borderwidth=1),
+        showlegend=True,
+    )
+    return fig
 
 
-# Upgraded KPI card with explicit "is not None" check to prevent silent deletion
-def kpi_card(icon_class, title, id_name, color, interactive_component=None, is_action=False):
-    bg_color = color if is_action else 'white'
-    text_color = 'white' if is_action else '#2c3e50'
-    icon_color = 'white' if is_action else color
+def build_power_bar(p_pv, p_uac, p_ess, p_g):
+    labels = ["☀ PV Gen", "🏠 UAC Load", "🔋 ESS", "⚡ GCP Net"]
+    values = [p_pv, -p_uac, p_ess, p_g]
+    colors = [C_AMBER, C_ORANGE, C_PURPLE,
+              C_GREEN if p_g <= 0 else C_RED]
+    border = ["rgba(0,0,0,0.08)"] * 4
 
-    card_content = [
-        html.Div(style={'display': 'flex', 'alignItems': 'center', 'gap': '12px', 'marginBottom': '10px'}, children=[
-            html.Div(html.I(className=icon_class), style={'fontSize': '24px', 'color': icon_color,
-                                                          'backgroundColor': 'rgba(0,0,0,0.05)' if not is_action else 'rgba(255,255,255,0.2)',
-                                                          'padding': '10px', 'borderRadius': '50%'}),
+    fig = go.Figure(go.Bar(
+        x=labels, y=values,
+        marker=dict(color=colors, line=dict(color=border, width=1)),
+        text=[f"{v:+.2f} kW" for v in values],
+        textposition="outside",
+        textfont=dict(size=10, family=FONT_MONO, color=C_TEXT),
+        width=0.5,
+    ))
+    fig.add_hline(y=0, line=dict(color=C_MUTED, width=1))
+    fig.update_layout(**PLOT_BASE,
+        margin=dict(l=50, r=20, t=20, b=36), height=200,
+        xaxis=dict(color=C_MUTED, showgrid=False, linecolor=C_BORDER,
+                   linewidth=1, showline=True,
+                   tickfont=dict(family=FONT_MONO, size=9, color=C_MUTED)),
+        yaxis=dict(**AXIS_STYLE, title="Power (kW)"),
+        bargap=0.35,
+    )
+    return fig
+
+
+def build_reward_gauge(total_reward, r_eco, penalty):
+    col = (C_GREEN if total_reward > 0
+           else C_AMBER if total_reward > -0.5
+           else C_RED)
+    fig = go.Figure(go.Indicator(
+        mode="gauge+number+delta",
+        value=total_reward,
+        delta={"reference": 0, "valueformat": ".3f",
+               "increasing": {"color": C_GREEN},
+               "decreasing": {"color": C_RED}},
+        number={"valueformat": ".3f",
+                "font": {"size": 22, "family": FONT_MONO, "color": C_TEXT}},
+        title={"text": f"r_eco = {r_eco:+.3f}   |   penalty = {penalty:.3f}",
+               "font": {"size": 10, "color": C_MUTED, "family": FONT_SANS}},
+        gauge={
+            "axis": {"range": [-2.5, 0.6], "nticks": 8,
+                     "tickfont": {"size": 8, "family": FONT_MONO},
+                     "tickcolor": C_MUTED},
+            "bar":  {"color": col, "thickness": 0.22},
+            "bgcolor": C_LIGHT,
+            "borderwidth": 0,
+            "steps": [
+                {"range": [-2.5, -0.5], "color": "#FEE2E2"},
+                {"range": [-0.5,  0.0], "color": "#FEF3C7"},
+                {"range": [ 0.0,  0.6], "color": "#D1FAE5"},
+            ],
+            "threshold": {"line": {"color": C_TEXT, "width": 2},
+                          "thickness": 0.8, "value": 0},
+        }
+    ))
+    fig.update_layout(paper_bgcolor="rgba(0,0,0,0)",
+                      font=dict(family=FONT_SANS, color=C_TEXT),
+                      margin=dict(l=20, r=20, t=30, b=10), height=170)
+    return fig
+
+
+def build_gradient_ascent(advantage):
+    """
+    Proper PPO clipped surrogate objective plot.
+
+    X-axis : probability ratio  r_t(θ) = π_θ(a|s) / π_θ_old(a|s)
+    Y-axis : L^CLIP = min( r·A,  clip(r, 1-ε, 1+ε)·A )
+
+    Shows:
+      • unclipped linear r·A               (dashed grey)
+      • clipped PPO objective L^CLIP        (solid blue)
+      • clip region [1-ε, 1+ε] shaded band
+      • current policy point at r = 1
+      • gradient ascent arrow following the actual curve
+    """
+    eps    = PPO_EPSILON
+    r_vals = np.linspace(0.3, 1.9, 400)
+    A      = advantage
+
+    linear  = r_vals * A
+    clipped = np.minimum(r_vals * A,
+                         np.clip(r_vals, 1 - eps, 1 + eps) * A)
+
+    # y-range padding
+    all_y   = np.concatenate([linear, clipped])
+    y_span  = max(abs(all_y.max()), abs(all_y.min()), 0.01)
+    y_lo    = all_y.min() - 0.12 * y_span
+    y_hi    = all_y.max() + 0.18 * y_span
+
+    fig = go.Figure()
+
+    # ── Clip region band ─────────────────────────────────────────────────────
+    fig.add_shape(type="rect",
+        x0=1 - eps, x1=1 + eps, y0=y_lo, y1=y_hi,
+        fillcolor="rgba(37,99,235,0.06)",
+        line=dict(color=C_BLUE, width=1, dash="dot"),
+        layer="below")
+    fig.add_annotation(
+        x=1.0, y=y_hi, yshift=-2,
+        text=f"<b>Clip  [{1-eps:.1f}, {1+eps:.1f}]</b>",
+        showarrow=False,
+        font=dict(size=9, color=C_BLUE, family=FONT_SANS),
+        yanchor="top")
+
+    # ── Unclipped reference line ─────────────────────────────────────────────
+    fig.add_trace(go.Scatter(
+        x=r_vals, y=linear, mode="lines",
+        line=dict(color=C_BORDER, width=1.8, dash="dash"),
+        name="r·A  (unclipped)", showlegend=True,
+        hovertemplate="r=%{x:.2f}<br>r·A=%{y:.4f}<extra></extra>"))
+
+    # ── PPO clipped objective ────────────────────────────────────────────────
+    fig.add_trace(go.Scatter(
+        x=r_vals, y=clipped, mode="lines",
+        line=dict(color=C_BLUE, width=2.8),
+        name="L^CLIP  (PPO)", showlegend=True,
+        hovertemplate="r=%{x:.2f}<br>L^CLIP=%{y:.4f}<extra></extra>"))
+
+    # ── Current policy at r = 1 ──────────────────────────────────────────────
+    l_curr = float(np.interp(1.0, r_vals, clipped))
+    fig.add_shape(type="line", x0=1.0, x1=1.0, y0=y_lo, y1=l_curr,
+                  line=dict(color=C_MUTED, width=1, dash="dot"))
+    fig.add_trace(go.Scatter(
+        x=[1.0], y=[l_curr], mode="markers",
+        marker=dict(size=14, color=C_RED, symbol="circle",
+                    line=dict(color="white", width=2.5)),
+        name="Current policy  (r=1)", showlegend=True,
+        hovertemplate=f"r=1.00<br>L={l_curr:.4f}<extra></extra>"))
+
+    # ── Gradient ascent arrow ────────────────────────────────────────────────
+    # Direction: towards higher L^CLIP
+    #  A > 0 → increasing r raises L until clip kicks in → arrow right
+    #  A < 0 → decreasing r raises L until clip kicks in → arrow left
+    delta_r  = 0.20 * (1 if A >= 0 else -1)
+    r_tip    = float(np.clip(1.0 + delta_r, r_vals[0], r_vals[-1]))
+    l_tip    = float(np.interp(r_tip, r_vals, clipped))
+    arr_col  = C_GREEN if A >= 0 else C_RED
+    dir_lbl  = ("→ Increase action prob" if A >= 0
+                else "← Decrease action prob")
+
+    fig.add_annotation(
+        x=r_tip, y=l_tip,
+        ax=1.0,  ay=l_curr,
+        xref="x", yref="y", axref="x", ayref="y",
+        showarrow=True,
+        arrowhead=3, arrowsize=1.6, arrowwidth=3, arrowcolor=arr_col)
+
+    label_xshift = 10 if A >= 0 else -10
+    fig.add_annotation(
+        x=r_tip, y=l_tip,
+        text=f"<b>∇ Gradient Ascent<br>{dir_lbl}</b>",
+        showarrow=False,
+        font=dict(size=9, color=arr_col, family=FONT_SANS),
+        xanchor="left" if A >= 0 else "right",
+        xshift=label_xshift, align="left")
+
+    # ── Advantage label ──────────────────────────────────────────────────────
+    fig.add_annotation(
+        x=0.32, y=y_hi, yshift=-2,
+        text=f"<b>Aₜ = {A:+.4f}</b>",
+        showarrow=False, xanchor="left", yanchor="top",
+        font=dict(size=10, color=C_AMBER, family=FONT_MONO))
+
+    fig.update_layout(**PLOT_BASE,
+        margin=dict(l=58, r=20, t=32, b=44), height=220,
+        xaxis=dict(**AXIS_STYLE,
+                   title="Probability Ratio  rₜ(θ)",
+                   range=[0.25, 1.95], dtick=0.2,
+                   tickvals=[0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8],
+                   tickformat=".1f"),
+        yaxis=dict(**AXIS_STYLE,
+                   title="Objective  L^CLIP(θ)",
+                   tickformat=".3f"),
+        legend=dict(x=0.01, y=0.01 if A >= 0 else 0.99,
+                    yanchor="bottom" if A >= 0 else "top",
+                    font=dict(size=9, family=FONT_SANS),
+                    bgcolor="rgba(255,255,255,0.85)",
+                    bordercolor=C_BORDER, borderwidth=1),
+    )
+    return fig
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# UI HELPERS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def card(children, style_extra=None):
+    base = {
+        "backgroundColor": C_WHITE,
+        "border": f"1px solid {C_BORDER}",
+        "borderRadius": "10px",
+        "padding": "16px",
+        "boxShadow": "0 1px 3px rgba(0,0,0,0.06), 0 1px 2px rgba(0,0,0,0.04)",
+        "display": "flex",
+        "flexDirection": "column",
+    }
+    if style_extra:
+        base.update(style_extra)
+    return html.Div(style=base, children=children)
+
+
+def card_title(step_num, title, color=C_BLUE):
+    return html.Div(style={
+        "display": "flex", "alignItems": "center", "gap": "8px",
+        "marginBottom": "12px", "paddingBottom": "10px",
+        "borderBottom": f"1px solid {C_BORDER}",
+    }, children=[
+        html.Div(str(step_num), style={
+            "backgroundColor": color, "color": "white",
+            "borderRadius": "6px", "width": "22px", "height": "22px",
+            "display": "flex", "alignItems": "center", "justifyContent": "center",
+            "fontSize": "11px", "fontWeight": "700", "flexShrink": "0",
+            "fontFamily": FONT_MONO,
+        }),
+        html.Div(title, style={
+            "fontSize": "13px", "fontWeight": "600", "color": C_TEXT,
+            "fontFamily": FONT_SANS,
+        }),
+    ])
+
+
+def kpi_card(icon_cls, label, kpi_id, accent, slider=None, is_action=False):
+    bg     = accent if is_action else C_WHITE
+    txt_c  = "white" if is_action else C_TEXT
+    muted  = "rgba(255,255,255,0.75)" if is_action else C_MUTED
+    icon_c = "rgba(255,255,255,0.9)"  if is_action else accent
+    icon_bg= "rgba(255,255,255,0.18)" if is_action else f"color-mix(in srgb, {accent} 12%, white)"
+
+    children = [
+        html.Div(style={"display": "flex", "alignItems": "center", "gap": "10px"}, children=[
+            html.Div(html.I(className=icon_cls), style={
+                "fontSize": "18px", "color": icon_c,
+                "backgroundColor": icon_bg,
+                "padding": "9px", "borderRadius": "8px", "flexShrink": "0",
+            }),
             html.Div([
-                html.Div(title, style={'fontSize': '11px', 'color': text_color, 'opacity': '0.8', 'fontWeight': 'bold',
-                                       'textTransform': 'uppercase'}),
-                html.Div(id=id_name, style={'fontSize': '18px', 'fontWeight': 'bold', 'color': text_color})
-            ])
-        ])
+                html.Div(label, style={
+                    "fontSize": "10px", "color": muted, "fontWeight": "600",
+                    "textTransform": "uppercase", "letterSpacing": "0.07em",
+                    "fontFamily": FONT_SANS,
+                }),
+                html.Div(id=kpi_id, style={
+                    "fontSize": "17px", "fontWeight": "700", "color": txt_c,
+                    "fontFamily": FONT_MONO, "lineHeight": "1.3",
+                }),
+            ]),
+        ]),
+    ]
+    if slider is not None:
+        children.append(html.Div(slider, style={"marginTop": "10px", "paddingTop": "6px",
+                                                "borderTop": "1px solid rgba(0,0,0,0.06)"}))
+
+    border = "none" if is_action else f"1px solid {C_BORDER}"
+    return html.Div(style={
+        "flex": "1", "backgroundColor": bg,
+        "border": border,
+        "borderRadius": "10px", "padding": "12px",
+        "boxShadow": "0 1px 3px rgba(0,0,0,0.07)",
+        "display": "flex", "flexDirection": "column", "justifyContent": "space-between",
+        "minWidth": "0",
+    }, children=children)
+
+
+def math_block(latex_lines, bg=C_LIGHT):
+    content = "\n\n".join(latex_lines)
+    return html.Div(
+        dcc.Markdown(content, mathjax=True,
+                     style={"fontSize": "12px", "lineHeight": "1.85",
+                            "color": C_TEXT, "margin": "0"}),
+        style={"backgroundColor": bg, "borderRadius": "8px",
+               "padding": "14px", "border": f"1px solid {C_BORDER}"})
+
+
+def badge(text, color, bg):
+    return html.Div(text, style={
+        "display": "inline-block",
+        "padding": "6px 12px",
+        "borderRadius": "6px",
+        "fontSize": "11px",
+        "fontWeight": "700",
+        "color": color,
+        "backgroundColor": bg,
+        "border": f"1px solid {color}",
+        "fontFamily": FONT_SANS,
+        "letterSpacing": "0.04em",
+        "textAlign": "center",
+        "width": "100%",
+    })
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# LAYOUT
+# ─────────────────────────────────────────────────────────────────────────────
+app.layout = html.Div(style={
+    "fontFamily": FONT_SANS, "backgroundColor": C_BG,
+    "minHeight": "100vh", "padding": "18px 20px",
+    "boxSizing": "border-box",
+}, children=[
+
+    dcc.Interval(id="loop", interval=1500, n_intervals=0, disabled=False),
+
+    # ── HEADER ────────────────────────────────────────────────────────────────
+    html.Div(style={
+        "display": "flex", "justifyContent": "space-between", "alignItems": "flex-start",
+        "marginBottom": "18px", "paddingBottom": "14px",
+        "borderBottom": f"1px solid {C_BORDER}",
+    }, children=[
+        html.Div([
+            html.Div(style={"display": "flex", "alignItems": "center", "gap": "10px"}, children=[
+                html.Div(style={
+                    "width": "36px", "height": "36px", "borderRadius": "9px",
+                    "backgroundColor": C_BLUE, "display": "flex",
+                    "alignItems": "center", "justifyContent": "center",
+                }, children=html.I(className="fas fa-brain",
+                                   style={"color": "white", "fontSize": "16px"})),
+                html.Div([
+                    html.Div("PPO-rp Microgrid Agent", style={
+                        "fontSize": "19px", "fontWeight": "700", "color": C_TEXT,
+                        "letterSpacing": "-0.02em", "fontFamily": FONT_SANS,
+                    }),
+                    html.Div("Proximal Policy Optimisation · Energy Management Simulation",
+                             style={"fontSize": "11px", "color": C_MUTED,
+                                    "fontFamily": FONT_MONO, "marginTop": "1px"}),
+                ]),
+            ]),
+        ]),
+        html.Div(style={"display": "flex", "alignItems": "center", "gap": "10px"}, children=[
+            html.Div(id="step-badge", style={
+                "fontSize": "11px", "color": C_MUTED, "fontFamily": FONT_MONO,
+                "backgroundColor": C_LIGHT, "border": f"1px solid {C_BORDER}",
+                "borderRadius": "6px", "padding": "6px 12px",
+            }),
+            html.Button("⏸  Pause", id="play-pause-btn", n_clicks=0, style={
+                "backgroundColor": C_RED, "color": "white", "border": "none",
+                "padding": "8px 18px", "borderRadius": "7px", "cursor": "pointer",
+                "fontWeight": "600", "fontSize": "12px",
+                "fontFamily": FONT_SANS, "letterSpacing": "0.03em",
+            }),
+        ]),
+    ]),
+
+    # ── KPI ROW ───────────────────────────────────────────────────────────────
+    html.Div(style={"display": "flex", "gap": "10px", "marginBottom": "16px", "flexWrap": "wrap"}, children=[
+        kpi_card("fas fa-battery-three-quarters", "Battery SoC",    "kpi-soc",    C_GREEN,
+                 dcc.Slider(id="soc", min=0.0, max=1.0, step=0.01, value=0.5,
+                            marks=None, updatemode="drag",
+                            tooltip={"always_visible": False})),
+        kpi_card("fas fa-solar-panel",            "PV Generation",  "kpi-pv",     C_AMBER,
+                 dcc.Slider(id="p_pv", min=0.0, max=5.0, step=0.1, value=3.0,
+                            marks=None, updatemode="drag",
+                            tooltip={"always_visible": False})),
+        kpi_card("fas fa-house",                  "Household Load", "kpi-uac",    C_ORANGE,
+                 dcc.Slider(id="p_uac", min=0.0, max=5.0, step=0.1, value=1.0,
+                            marks=None, updatemode="drag",
+                            tooltip={"always_visible": False})),
+        kpi_card("fas fa-bolt",                   "Draw Price",     "kpi-draw",   C_RED,
+                 dcc.Slider(id="omega_draw", min=0.05, max=0.50, step=0.01, value=0.20,
+                            marks=None, updatemode="drag",
+                            tooltip={"always_visible": False})),
+        kpi_card("fas fa-hand-holding-dollar",    "Feed Price",     "kpi-feed",   C_SKY,
+                 dcc.Slider(id="omega_feed", min=0.01, max=0.20, step=0.01, value=0.08,
+                            marks=None, updatemode="drag",
+                            tooltip={"always_visible": False})),
+        kpi_card("fas fa-microchip", "AI Action  (P_ESS)", "kpi-action", C_PURPLE, is_action=True),
+    ]),
+
+    # ── MAIN 3-COLUMN GRID ───────────────────────────────────────────────────
+    html.Div(style={"display": "flex", "gap": "14px", "alignItems": "stretch"}, children=[
+
+        # ── COLUMN 1 : Actor → Policy ────────────────────────────────────────
+        html.Div(style={"flex": "1", "display": "flex", "flexDirection": "column", "gap": "14px"}, children=[
+
+            card([
+                card_title(1, "Actor Neural Network", C_BLUE),
+                dcc.Graph(id="nn-graph", config={"displayModeBar": False},
+                          style={"flex": "1"}),
+            ]),
+
+            card([
+                card_title(2, "Gaussian Policy  π_θ(a|s)", C_PURPLE),
+                math_block([
+                    r"$\pi_\theta(a_t|s_t) = \mathcal{N}(\mu_t,\;\sigma_t^2)$",
+                    r"$a_t \sim \pi_\theta \quad a_t \in [-1,\;1]$",
+                ]),
+                html.Div(style={"height": "10px"}),
+                dcc.Graph(id="policy-graph", config={"displayModeBar": False},
+                          style={"flex": "1"}),
+            ]),
+        ]),
+
+        # ── COLUMN 2 : Physics → Reward ──────────────────────────────────────
+        html.Div(style={"flex": "1", "display": "flex", "flexDirection": "column", "gap": "14px"}, children=[
+
+            card([
+                card_title(3, "GCP Power Balance", C_AMBER),
+                math_block([r"$P_{GCP,t} = P_{UAC,t} - P_{PV,t} + a_t \cdot P_{MAX}$"]),
+                html.Div(style={"height": "10px"}),
+                dcc.Graph(id="power-bar", config={"displayModeBar": False},
+                          style={"flex": "1"}),
+            ]),
+
+            card([
+                card_title(4, "Step Reward  (PPO-rp)", C_GREEN),
+                math_block([
+                    r"$r_{eco} = \Omega_F P_{G,F} - \Omega_D P_{G,D}$",
+                    r"$\Psi_t = \max(0,\;0.1-SoC)+\max(0,\;SoC-0.9)$",
+                    r"$r_t = r_{eco} - \lambda\,\Psi_t \qquad \lambda=" + f"{int(PENALTY_LAMBDA)}" + r"$",
+                ]),
+                html.Div(style={"height": "10px"}),
+                dcc.Graph(id="reward-gauge", config={"displayModeBar": False}),
+                html.Div(id="reward-badge-div", style={"marginTop": "8px"}),
+            ]),
+        ]),
+
+        # ── COLUMN 3 : MDP Formulation → PPO Objective ───────────────────────
+        html.Div(style={"flex": "1", "display": "flex", "flexDirection": "column", "gap": "14px"}, children=[
+
+            card([
+                card_title(5, "MDP State Space", C_INDIGO),
+                math_block([
+                    r"$s_t = \bigl[SoC_t,\;P_{PV,t},\;P_{UAC,t},\;\Omega_D,\;\Omega_F\bigr]$",
+                    r"$a_t \in [-1,\,1] \;\Rightarrow\; P_{ESS} = a_t \cdot P_{MAX}$",
+                    r"$SoC_{t+1} = SoC_t + \frac{P_{ESS}\,\Delta t}{C_{bat}}$",
+                ]),
+                html.Div(style={"height": "10px"}),
+                # Live state vector
+                html.Div(id="state-vector", style={
+                    "backgroundColor": "#F8FAFF",
+                    "border": f"1px solid {C_BLUE}22",
+                    "borderRadius": "8px", "padding": "10px 14px",
+                    "fontFamily": FONT_MONO, "fontSize": "11px", "color": C_TEXT,
+                    "lineHeight": "1.8",
+                }),
+            ]),
+
+            card([
+                card_title(6, "PPO Clipped Surrogate Objective", C_SKY),
+                math_block([
+                    r"$L^{CLIP}(\theta)=\mathbb{E}_t\!\left[\min\!\left("
+                    r"r_t A_t,\;\mathrm{clip}(r_t,1{-}\varepsilon,1{+}\varepsilon)A_t"
+                    r"\right)\right]$",
+                    r"$r_t(\theta)=\frac{\pi_\theta(a_t|s_t)}{\pi_{\theta_{old}}(a_t|s_t)}"
+                    r"\qquad A_t = r_t - V_\phi(s_t)$",
+                ]),
+                html.Div(style={"height": "10px"}),
+                dcc.Graph(id="gradient-graph", config={"displayModeBar": False},
+                          style={"flex": "1"}),
+            ]),
+        ]),
+    ]),
+])
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PLAY / PAUSE
+# ─────────────────────────────────────────────────────────────────────────────
+@app.callback(
+    Output("loop", "disabled"),
+    Output("play-pause-btn", "children"),
+    Output("play-pause-btn", "style"),
+    Input("play-pause-btn", "n_clicks"),
+    State("loop", "disabled"),
+)
+def toggle(n, paused):
+    base = {"color": "white", "border": "none", "padding": "8px 18px",
+            "borderRadius": "7px", "cursor": "pointer", "fontWeight": "600",
+            "fontSize": "12px", "fontFamily": FONT_SANS, "letterSpacing": "0.03em"}
+    if n > 0:
+        new_paused = not paused
+        return (new_paused,
+                "▶  Resume" if new_paused else "⏸  Pause",
+                {**base, "backgroundColor": C_GREEN if new_paused else C_RED})
+    return paused, "⏸  Pause", {**base, "backgroundColor": C_RED}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MAIN SIMULATION CALLBACK
+# ─────────────────────────────────────────────────────────────────────────────
+@app.callback(
+    [
+        Output("kpi-soc",          "children"),
+        Output("kpi-pv",           "children"),
+        Output("kpi-uac",          "children"),
+        Output("kpi-draw",         "children"),
+        Output("kpi-feed",         "children"),
+        Output("kpi-action",       "children"),
+        Output("step-badge",       "children"),
+        Output("nn-graph",         "figure"),
+        Output("policy-graph",     "figure"),
+        Output("power-bar",        "figure"),
+        Output("reward-gauge",     "figure"),
+        Output("reward-badge-div", "children"),
+        Output("gradient-graph",   "figure"),
+        Output("state-vector",     "children"),
+        Output("soc",              "value"),
+    ],
+    [
+        Input("loop",       "n_intervals"),
+        Input("p_pv",       "value"),
+        Input("p_uac",      "value"),
+        Input("omega_draw", "value"),
+        Input("omega_feed", "value"),
+    ],
+    [State("soc", "value")],
+)
+def update(n, p_pv, p_uac, omega_draw, omega_feed, soc):
+    # Null-safety
+    soc        = soc        if soc        is not None else 0.5
+    p_pv       = p_pv       if p_pv       is not None else 3.0
+    p_uac      = p_uac      if p_uac      is not None else 1.0
+    omega_draw = omega_draw if omega_draw is not None else 0.20
+    omega_feed = omega_feed if omega_feed is not None else 0.08
+
+    # ── Step 1 : Actor ────────────────────────────────────────────────────────
+    mu, sigma = mock_actor_network(soc, p_pv, p_uac, omega_draw, omega_feed)
+
+    # ── Step 2 : Sample action ────────────────────────────────────────────────
+    sampled_a = float(np.clip(np.random.normal(mu, sigma), -1.0, 1.0))
+    p_ess     = sampled_a * P_MAX
+
+    # ── Step 3 : Physics ──────────────────────────────────────────────────────
+    p_g      = p_uac - p_pv + p_ess
+    p_g_draw = max(0.0, p_g)
+    p_g_feed = abs(min(0.0, p_g))
+
+    # ── Step 4 : Reward ───────────────────────────────────────────────────────
+    r_eco         = omega_feed * p_g_feed - omega_draw * p_g_draw
+    next_soc_raw  = soc + (p_ess * DT) / BATTERY_CAP
+    penalty       = max(0.0, 0.1 - next_soc_raw) + max(0.0, next_soc_raw - 0.9)
+    total_penalty = PENALTY_LAMBDA * penalty
+    total_reward  = r_eco - total_penalty
+    next_soc      = float(np.clip(next_soc_raw, 0.0, 1.0))
+
+    # ── Step 6 : PPO advantage ────────────────────────────────────────────────
+    v_s       = -0.05 * p_uac          # mock value baseline
+    advantage = total_reward - v_s
+
+    # ── Reward badge ──────────────────────────────────────────────────────────
+    if total_penalty > 0:
+        badge_txt, badge_col, badge_bg = "⚠  SoC CONSTRAINT VIOLATED",       C_RED,    "#FEF2F2"
+    elif r_eco > 0.01:
+        badge_txt, badge_col, badge_bg = "✓  GRID EXPORT — EARNING REVENUE",  C_GREEN,  "#F0FDF4"
+    elif p_ess < -0.01:
+        badge_txt, badge_col, badge_bg = "⇣  DISCHARGING — SAVING GRID COST", C_SKY,    "#F0F9FF"
+    elif p_ess > 0.01:
+        badge_txt, badge_col, badge_bg = "⇡  CHARGING — STORING ENERGY",      C_AMBER,  "#FFFBEB"
+    else:
+        badge_txt, badge_col, badge_bg = "⊙  BALANCED — ZERO NET EXCHANGE",   C_MUTED,  C_LIGHT
+
+    # ── State vector display ──────────────────────────────────────────────────
+    state_lines = [
+        f"sₜ = [  SoC={next_soc*100:.1f}%",
+        f"       P_PV={p_pv:.2f} kW",
+        f"       P_UAC={p_uac:.2f} kW",
+        f"       Ω_draw=${omega_draw:.2f}",
+        f"       Ω_feed=${omega_feed:.2f}  ]",
+        f"",
+        f"aₜ  = {sampled_a:+.4f}  →  P_ESS = {p_ess:+.3f} kW",
+        f"μ   = {mu:+.4f}    σ  = {sigma:.4f}",
     ]
 
-    # CRITICAL FIX: Explicitly check for None instead of relying on Python's boolean evaluation of Dash components
-    if interactive_component is not None:
-        card_content.append(html.Div(interactive_component, style={'marginTop': 'auto', 'padding': '0 10px'}))
-
-    return html.Div(style={'flex': '1', 'backgroundColor': bg_color, 'padding': '12px', 'borderRadius': '8px',
-                           'boxShadow': '0 2px 4px rgba(0,0,0,0.1)', 'display': 'flex', 'flexDirection': 'column',
-                           'justifyContent': 'space-between'}, children=card_content)
-
-
-def grid_card(title, content):
-    return html.Div(style={
-        'backgroundColor': 'white', 'padding': '15px', 'borderRadius': '8px',
-        'boxShadow': '0 2px 5px rgba(0,0,0,0.05)', 'flex': '1',
-        'display': 'flex', 'flexDirection': 'column'
-    }, children=[
-        html.H4(title, style=HEADER_STYLE),
-        html.Div(content, style={'flex': '1', 'display': 'flex', 'flexDirection': 'column', 'justifyContent': 'center'})
-    ])
-
-
-# --- APP LAYOUT ---
-app.layout = html.Div(
-    style={'fontFamily': 'Segoe UI, Arial, sans-serif', 'backgroundColor': '#eef2f5', 'minHeight': '100vh',
-           'padding': '15px', 'boxSizing': 'border-box', 'display': 'flex', 'flexDirection': 'column'}, children=[
-
-        # TOP HEADER
-        html.Div(style={'display': 'flex', 'justifyContent': 'space-between', 'alignItems': 'center',
-                        'marginBottom': '15px'}, children=[
-            html.H2(html.Span(["PPO-rp Microgrid Agent ", html.Span("Live Simulation", style={'color': '#e74c3c'})]),
-                    style={'margin': '0', 'color': '#2c3e50', 'fontSize': '22px'}),
-            html.Button('⏸ Pause Simulation', id='play-pause-btn', n_clicks=0,
-                        style={'backgroundColor': '#e74c3c', 'color': 'white', 'border': 'none', 'padding': '8px 16px',
-                               'borderRadius': '5px', 'cursor': 'pointer', 'fontWeight': 'bold'})
-        ]),
-
-        dcc.Interval(id='simulation-loop', interval=1500, n_intervals=0, disabled=False),
-
-        # ROW 1: KPI METRIC CARDS WITH INTEGRATED SLIDERS
-        html.Div(style={'display': 'flex', 'gap': '12px', 'marginBottom': '15px'}, children=[
-            kpi_card("fas fa-battery-half", "Battery SoC", "kpi-soc", "#27ae60",
-                     dcc.Slider(id='soc', min=0.0, max=1.0, step=0.01, value=0.5,
-                                tooltip={"placement": "bottom", "always_visible": False})),
-
-            kpi_card("fas fa-solar-panel", "PV Generation", "kpi-pv", "#f39c12",
-                     dcc.Slider(id='p_pv', min=0.0, max=5.0, step=0.1, value=3.0)),
-
-            kpi_card("fas fa-home", "Household Load", "kpi-uac", "#e67e22",
-                     dcc.Slider(id='p_uac', min=0.0, max=5.0, step=0.1, value=1.0)),
-
-            kpi_card("fas fa-plug", "Grid Draw Price", "kpi-draw", "#c0392b",
-                     dcc.Slider(id='omega_draw', min=0.05, max=0.50, step=0.01, value=0.20)),
-
-            kpi_card("fas fa-hand-holding-dollar", "Grid Feed Price", "kpi-feed", "#2980b9",
-                     dcc.Slider(id='omega_feed', min=0.01, max=0.20, step=0.01, value=0.08)),
-
-            kpi_card("fas fa-microchip", "AI Action Taken", "kpi-action", "#8e44ad", is_action=True),
-        ]),
-
-        # ROW 2: 3-COLUMN MAIN LAYOUT (6 EQUAL CARDS)
-        html.Div(style={'display': 'flex', 'gap': '15px', 'flex': '1'}, children=[
-
-            # COLUMN 1: AI Brain
-            html.Div(style={'flex': '1', 'display': 'flex', 'flexDirection': 'column', 'gap': '15px'}, children=[
-                grid_card("1. Actor Neural Network",
-                          dcc.Graph(id='nn-graph', config={'displayModeBar': False}, style={'width': '100%'})),
-
-                grid_card("2. Gaussian Policy & Sampling", html.Div([
-                    dcc.Markdown(
-                        r"$\pi_\theta(a_t|s_t) = \frac{1}{\sigma_t\sqrt{2\pi}} \exp \left( -\frac{(a_t - \mu_t)^2}{2\sigma_t^2} \right)$" + "\n\n" +
-                        r"**Sample:** $a_t \sim \mathcal{N}(\mu_t, \sigma_t^2)$",
-                        mathjax=True, style={'fontSize': '12px', 'textAlign': 'center', 'marginBottom': '5px'}
-                    ),
-                    dcc.Graph(id='policy-graph', config={'displayModeBar': False}, style={'width': '100%'})
-                ], style={'display': 'flex', 'flexDirection': 'column', 'height': '100%'}))
-            ]),
-
-            # COLUMN 2: Physical Outcomes
-            html.Div(style={'flex': '1', 'display': 'flex', 'flexDirection': 'column', 'gap': '15px'}, children=[
-                grid_card("3. GCP Power Balance", html.Div([
-                    dcc.Markdown(r"$P_{GCP,t} = P_{UAC,t} - P_{PV,t} + (a_t \times P_{MAX})$", mathjax=True,
-                                 style={'fontSize': '12px', 'textAlign': 'center', 'marginBottom': '5px'}),
-                    dcc.Graph(id='power-bar', config={'displayModeBar': False}, style={'width': '100%'})
-                ], style={'display': 'flex', 'flexDirection': 'column', 'height': '100%'})),
-
-                grid_card("4. Constrained Reward (PPO-rp)", html.Div(
-                    style={'display': 'flex', 'flexDirection': 'column', 'height': '100%', 'justifyContent': 'center'},
-                    children=[
-                        dcc.Graph(id='reward-indicator', config={'displayModeBar': False}, style={'width': '100%'}),
-                        html.Div(id='reward-explanation',
-                                 style={'padding': '10px', 'borderRadius': '5px', 'fontSize': '11px',
-                                        'lineHeight': '1.4', 'marginTop': '10px'})
-                    ]))
-            ]),
-
-            # COLUMN 3: Mathematics & Learning
-            html.Div(style={'flex': '1', 'display': 'flex', 'flexDirection': 'column', 'gap': '15px'}, children=[
-                grid_card("5. System Mathematics", html.Div(
-                    style={'padding': '15px', 'backgroundColor': '#f8f9fa', 'borderRadius': '5px', 'height': '100%',
-                           'display': 'flex', 'flexDirection': 'column', 'justifyContent': 'center'}, children=[
-                        dcc.Markdown(
-                            r"**State:** $s_t = [SoC_t, P_{PV,t}, P_{UAC,t}, \Omega_{draw}, \Omega_{feed}]$" + "\n\n" +
-                            r"**Eco Reward:** $r_{eco} = \Omega_{feed}P_{G,F} - \Omega_{draw}P_{G,D}$" + "\n\n" +
-                            r"**Safety Pen:** $\Psi_t = \max(0, 0.1 - SoC) + \max(0, SoC - 0.9)$" + "\n\n" +
-                            r"**Final Reward:** $r_t = r_{eco} - \lambda\Psi_t$",
-                            mathjax=True, style={'fontSize': '13px', 'lineHeight': '1.8'}
-                        )
-                    ])),
-
-                grid_card("6. PPO Objective Gradient", html.Div([
-                    dcc.Markdown(
-                        r"$L^{CLIP} = \min\left( r_t(\theta) A_t, \text{clip}(r_t(\theta), 1-\epsilon, 1+\epsilon) A_t \right)$",
-                        mathjax=True, style={'fontSize': '12px', 'textAlign': 'center', 'marginBottom': '5px'}
-                    ),
-                    dcc.Graph(id='gradient-graph', config={'displayModeBar': False}, style={'width': '100%'})
-                ], style={'display': 'flex', 'flexDirection': 'column', 'height': '100%'}))
-            ])
-        ])
-    ])
-
-
-# --- CALLBACKS ---
-@app.callback(
-    Output('simulation-loop', 'disabled'),
-    Output('play-pause-btn', 'children'),
-    Output('play-pause-btn', 'style'),
-    Input('play-pause-btn', 'n_clicks'),
-    State('simulation-loop', 'disabled')
-)
-def toggle_simulation(n_clicks, is_disabled):
-    if n_clicks > 0:
-        disabled = not is_disabled
-        btn_text = "▶ Resume Simulation" if disabled else "⏸ Pause Simulation"
-        btn_color = "#27ae60" if disabled else "#e74c3c"
-        return disabled, btn_text, {'backgroundColor': btn_color, 'color': 'white', 'border': 'none',
-                                    'padding': '8px 16px', 'borderRadius': '5px', 'cursor': 'pointer',
-                                    'fontWeight': 'bold'}
-    return is_disabled, "⏸ Pause Simulation", {'backgroundColor': '#e74c3c', 'color': 'white', 'border': 'none',
-                                               'padding': '8px 16px', 'borderRadius': '5px', 'cursor': 'pointer',
-                                               'fontWeight': 'bold'}
-
-
-@app.callback(
-    [Output('kpi-soc', 'children'), Output('kpi-pv', 'children'), Output('kpi-uac', 'children'),
-     Output('kpi-draw', 'children'), Output('kpi-feed', 'children'), Output('kpi-action', 'children'),
-     Output('nn-graph', 'figure'), Output('policy-graph', 'figure'), Output('power-bar', 'figure'),
-     Output('reward-indicator', 'figure'), Output('reward-explanation', 'children'),
-     Output('reward-explanation', 'style'), Output('gradient-graph', 'figure'), Output('soc', 'value')],
-    [Input('simulation-loop', 'n_intervals'),
-     Input('p_pv', 'value'), Input('p_uac', 'value'),
-     Input('omega_draw', 'value'), Input('omega_feed', 'value')],
-    [State('soc', 'value')]
-)
-def update_dashboard(n_intervals, p_pv, p_uac, omega_draw, omega_feed, current_soc):
-    # SAFETY FALLBACK: Prevents initial load crash
-    if current_soc is None: current_soc = 0.5
-    if p_pv is None: p_pv = 3.0
-    if p_uac is None: p_uac = 1.0
-    if omega_draw is None: omega_draw = 0.20
-    if omega_feed is None: omega_feed = 0.08
-
-    kpi_pv = f"{p_pv:.1f} kW"
-    kpi_uac = f"{p_uac:.1f} kW"
-    kpi_draw = f"${omega_draw:.2f}"
-    kpi_feed = f"${omega_feed:.2f}"
-
-    # 1. Actor Network
-    mu, sigma = mock_actor_network(current_soc, p_pv, p_uac, omega_draw, omega_feed)
-    fig_nn = create_nn_figure(mu, sigma)
-
-    # 2. Policy & Sample
-    x_axis = np.linspace(-1.5, 1.5, 400)
-    y_axis = norm.pdf(x_axis, mu, sigma)
-    sampled_a_clipped = np.clip(np.random.normal(mu, sigma), -1.0, 1.0)
-    p_ess = sampled_a_clipped * P_MAX
-    kpi_action = f"{p_ess:+.2f} kW"
-
-    fig_policy = go.Figure()
-    fig_policy.add_trace(go.Scatter(x=x_axis, y=y_axis, mode='lines', line=dict(color='#8e44ad', width=3)))
-    fig_policy.add_trace(
-        go.Scatter(x=[sampled_a_clipped, sampled_a_clipped], y=[0, norm.pdf(sampled_a_clipped, mu, sigma)],
-                   mode='lines+markers', line=dict(color='#e74c3c', width=2, dash='dash'),
-                   marker=dict(size=10, symbol='diamond')))
-    fig_policy.update_layout(margin=dict(l=30, r=20, t=5, b=25), autosize=True, showlegend=False,
-                             xaxis_title="Action Space", yaxis_title="Density", plot_bgcolor="white")
-
-    # 3. Physics Engine
-    p_g = p_uac - p_pv + p_ess
-    fig_power = go.Figure(data=[go.Bar(x=['PV', 'UAC', 'ESS', 'GCP'], y=[p_pv, -p_uac, p_ess, p_g],
-                                       marker_color=['#f39c12', '#e67e22', '#8e44ad', '#34495e'],
-                                       text=[f"{v:+.2f}" for v in [p_pv, -p_uac, p_ess, p_g]], textposition='auto')])
-    fig_power.update_layout(margin=dict(l=30, r=20, t=5, b=25), autosize=True, plot_bgcolor="white")
-
-    # 4. Reward Calculation
-    p_g_draw, p_g_feed = max(0, p_g), abs(min(0, p_g))
-    r_eco = (omega_feed * p_g_feed) - (omega_draw * p_g_draw)
-
-    next_soc = current_soc + ((p_ess * DT) / BATTERY_CAPACITY)
-    penalty = max(0, 0.1 - next_soc) + max(0, next_soc - 0.9)
-    total_penalty = PENALTY_LAMBDA * penalty
-    total_reward = r_eco - total_penalty
-
-    next_soc_clipped = np.clip(next_soc, 0.0, 1.0)
-    kpi_soc = f"{next_soc_clipped * 100:.1f}%"
-
-    if total_penalty > 0:
-        exp_text, exp_color, bg_color = "⚠️ PENALTY: Action violated SoC bounds.", "#c0392b", "rgba(192, 57, 43, 0.1)"
-    elif r_eco > 0:
-        exp_text, exp_color, bg_color = "✅ PROFIT: Exported excess power to grid.", "#27ae60", "rgba(39, 174, 96, 0.1)"
-    elif r_eco < 0 and p_ess < -0.01:
-        exp_text, exp_color, bg_color = "🛡️ SAVING: Discharged to offset grid draw.", "#2980b9", "rgba(41, 128, 185, 0.1)"
-    elif r_eco < 0 and p_ess > 0.01:
-        exp_text, exp_color, bg_color = "🔋 INVESTING: Buying power to charge battery.", "#f39c12", "rgba(243, 156, 18, 0.1)"
-    else:
-        exp_text, exp_color, bg_color = "⚖️ BALANCED: Perfect supply/demand match.", "#7f8c8d", "rgba(127, 140, 141, 0.1)"
-
-    exp_style = {'padding': '8px', 'borderRadius': '5px', 'fontSize': '12px', 'color': exp_color,
-                 'backgroundColor': bg_color, 'fontWeight': 'bold', 'border': f'1px solid {exp_color}',
-                 'textAlign': 'center'}
-
-    fig_reward = go.Figure(go.Indicator(
-        mode="gauge+number", value=total_reward, number={'valueformat': '.2f'},
-        title={'text': f"Eco: ${r_eco:.2f} | Pen: -{total_penalty:.2f}", 'font': {'size': 11, 'color': 'gray'}},
-        gauge={'axis': {'range': [-2, 0.5]},
-               'bar': {'color': "#27ae60" if total_reward > -0.05 else "#c0392b"},
-               'steps': [{'range': [-2, -0.5], 'color': "#fadbd8"}, {'range': [-0.5, 0.5], 'color': "#d5f5e3"}]}
-    ))
-    fig_reward.update_layout(margin=dict(l=10, r=20, t=10, b=10), autosize=True)
-
-    # 5. PPO Objective Gradient Ascent Curve
-    v_s = -0.05 * p_uac
-    advantage_at = total_reward - v_s
-
-    r_t_vals = np.linspace(0.5, 1.5, 100)
-    l_clip = np.minimum(r_t_vals * advantage_at, np.clip(r_t_vals, 1 - PPO_EPSILON, 1 + PPO_EPSILON) * advantage_at)
-
-    current_rt = 1.0
-    current_l = current_rt * advantage_at
-
-    fig_grad = go.Figure()
-    fig_grad.add_trace(go.Scatter(x=r_t_vals, y=l_clip, mode='lines', line=dict(color='#2980b9', width=3)))
-    fig_grad.add_trace(go.Scatter(x=[current_rt], y=[current_l], mode='markers', marker=dict(color='#e74c3c', size=12)))
-
-    if advantage_at >= 0:
-        arrow_dx, arrow_dy, grad_color, grad_text, text_y_offset = 0.15, 0.15 * advantage_at, "#27ae60", "Ascent (Increase Prob)", -20
-    else:
-        arrow_dx, arrow_dy, grad_color, grad_text, text_y_offset = -0.15, -0.15 * advantage_at, "#c0392b", "Ascent (Decrease Prob)", -20
-
-    fig_grad.add_annotation(
-        x=current_rt + arrow_dx, y=current_l + arrow_dy,
-        ax=current_rt, ay=current_l,
-        xref="x", yref="y", axref="x", ayref="y",
-        showarrow=True, arrowhead=2, arrowsize=1.5, arrowwidth=3, arrowcolor=grad_color
+    return (
+        f"{next_soc*100:.1f}%",
+        f"{p_pv:.2f} kW",
+        f"{p_uac:.2f} kW",
+        f"${omega_draw:.2f}/kWh",
+        f"${omega_feed:.2f}/kWh",
+        f"{p_ess:+.2f} kW",
+        f"Step {n}  ·  Δt = {DT} h  ·  P_MAX = {P_MAX} kW",
+        build_nn_figure(mu, sigma),
+        build_policy_figure(mu, sigma, sampled_a),
+        build_power_bar(p_pv, p_uac, p_ess, p_g),
+        build_reward_gauge(total_reward, r_eco, total_penalty),
+        badge(badge_txt, badge_col, badge_bg),
+        build_gradient_ascent(advantage),
+        html.Pre("\n".join(state_lines),
+                 style={"margin": "0", "fontSize": "11px",
+                        "fontFamily": FONT_MONO, "color": C_TEXT,
+                        "lineHeight": "1.75"}),
+        next_soc,
     )
 
-    fig_grad.add_annotation(
-        x=current_rt + arrow_dx, y=current_l + arrow_dy,
-        text=grad_text, showarrow=False,
-        font=dict(color=grad_color, size=11, weight="bold"), yshift=text_y_offset
-    )
 
-    fig_grad.update_layout(
-        margin=dict(l=40, r=20, t=10, b=30), autosize=True, plot_bgcolor="white", showlegend=False,
-        xaxis=dict(title="Probability Ratio r_t(θ)", range=[0.5, 1.5], showgrid=True, gridcolor='#eee', zeroline=True,
-                   zerolinecolor='black'),
-        yaxis=dict(title="Objective L", showgrid=True, gridcolor='#eee', zeroline=True, zerolinecolor='black')
-    )
-
-    return kpi_soc, kpi_pv, kpi_uac, kpi_draw, kpi_feed, kpi_action, fig_nn, fig_policy, fig_power, fig_reward, exp_text, exp_style, fig_grad, next_soc_clipped
-
-
-if __name__ == '__main__':
-    app.run(debug=True)
+if __name__ == "__main__":
+    app.run(debug=True, host="0.0.0.0", port=8050)
